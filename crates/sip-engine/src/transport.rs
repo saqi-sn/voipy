@@ -59,12 +59,7 @@ impl BaresipControl {
         session_id: String,
         timeout: Duration,
     ) -> Result<Self, TransportError> {
-        let address: Address = private_address
-            .parse()
-            .map_err(|_| TransportError::InvalidAddress)?;
-        if !matches!(address.transport(), Transport::Unix(_)) {
-            return Err(TransportError::InvalidAddress);
-        }
+        let address = Self::validate_address(private_address)?;
         tokio::time::timeout(timeout, async {
             let conn = Builder::address(address)
                 .build()
@@ -101,6 +96,16 @@ impl BaresipControl {
         })
         .await
         .map_err(|_| TransportError::Timeout)?
+    }
+
+    pub(crate) fn validate_address(private_address: &str) -> Result<Address, TransportError> {
+        let address: Address = private_address
+            .parse()
+            .map_err(|_| TransportError::InvalidAddress)?;
+        if !matches!(address.transport(), Transport::Unix(_)) {
+            return Err(TransportError::InvalidAddress);
+        }
+        Ok(address)
     }
 
     /// A reply is command output, not proof of success. Never retry a timed-out dial blindly.

@@ -7,11 +7,11 @@ edition.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["process", "rt", "time"] }
+rustix = { version = "1", features = ["process"] }
 voip-domain = { path = "../domain" }
 zbus = { version = "6.6", default-features = false, features = ["proxy", "tokio"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["process"] }
 zbus = { version = "6.6", default-features = false, features = ["service"] }

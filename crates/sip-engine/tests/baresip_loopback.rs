@@ -6,7 +6,8 @@ use tokio::{
 };
 use voip_domain::{CallCoordinator, CallError, CallEvent, CallState, EventEffect};
 use voip_sip_engine::{
-    BaresipCallEvent, BaresipCallEventKind as Kind, BaresipControl, TransportError,
+    BaresipCallEvent, BaresipCallEventKind as Kind, BaresipControl, BaresipProcess, ProcessError,
+    TransportError,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -28,7 +29,7 @@ struct Peer {
     config: tempfile::TempDir,
     address: String,
     _bus: Child,
-    child: Option<Child>,
+    child: Option<BaresipProcess>,
 }
 
 impl Peer {
@@ -75,42 +76,29 @@ module_app ctrl_dbus.so
 
     async fn start(&mut self, session: &str) -> BaresipControl {
         assert!(self.child.is_none());
-        let log = fs::File::create(self.config.path().join("engine.log")).unwrap();
-        let child = Command::new("baresip")
-            .args(["-4", "-n", "127.0.0.1", "-c", "-f"])
-            .arg(self.config.path())
-            .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        self.child = Some(child);
-        let address = &self.address;
-        ready(async || {
-            let child = self.child.as_mut().unwrap();
-            if let Some(status) = child.try_wait().unwrap() {
-                let log = fs::read_to_string(self.config.path().join("engine.log")).unwrap();
-                panic!("loopback baresip exited with {status}:\n{log}");
-            }
-            let control =
-                BaresipControl::connect(address, pid, session.into(), Duration::from_millis(500))
-                    .await
-                    .ok()?;
-            control.invoke("reginfo").await.ok()?;
-            Some(control)
-        })
+        let (child, control) = BaresipProcess::start(
+            self.config.path(),
+            &self.address,
+            std::net::Ipv4Addr::LOCALHOST,
+            session.into(),
+            DEADLINE,
+            DEADLINE,
+        )
         .await
+        .unwrap();
+        self.child = Some(child);
+        control
     }
 
     async fn stop(&mut self) {
-        let mut child = self.child.take().unwrap();
+        let child = self.child.take().unwrap();
+        let status = timeout(DEADLINE * 2, child.shutdown(DEADLINE))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            timeout(DEADLINE, child.kill())
-                .await
-                .is_ok_and(|result| result.is_ok())
+            status.success(),
+            "baresip did not shut down cleanly: {status}"
         );
     }
 }
@@ -147,6 +135,20 @@ fn live_loopback_dial_answer_hangup_and_restart() {
             let mut alice = Peer::new("alice", alice_port, 440).await;
             let mut bob = Peer::new("bob", bob_port, 660).await;
             drop(ports);
+            let missing_bus = format!(
+                "unix:path={}",
+                alice.config.path().join("missing-bus").display()
+            );
+            let failed = BaresipProcess::start(
+                alice.config.path(),
+                &missing_bus,
+                std::net::Ipv4Addr::LOCALHOST,
+                "not-ready".into(),
+                Duration::from_millis(200),
+                DEADLINE,
+            )
+            .await;
+            assert!(matches!(failed, Err(ProcessError::StartupTimeout)));
             let mut caller = alice.start("alice-1").await;
             let mut callee = bob.start("bob-1").await;
 

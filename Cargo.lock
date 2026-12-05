@@ -388,6 +388,7 @@ name = "voip-sip-engine"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -1028,7 +1028,8 @@ Documentation edits alone do not authorize implementation or live calls.
 -   Test PipeWire audio.
 -   Test manual recording start/stop, both audio directions, format, and
     finalization after normal hangup and engine failure.
--   Test hold/resume, mute, DTMF, device discovery, selection, and hotplug.
+-   Test hold/resume, DTMF, device discovery, selection, and hotplug. Listening
+    verification of mute/unmute is deferred to Milestone 4 GUI acceptance.
 -   Verify credential delivery and runtime-file permissions.
 -   Record exact package/build/module versions, commands, sanitized event
     examples, reproduction steps, and package limitations in an evidence
@@ -1077,6 +1078,8 @@ flows are tested. Changes cannot implicitly interrupt an ongoing call.
 -   Dialer.
 -   Incoming-call flow.
 -   Active-call controls including hold/resume, mute, and DTMF.
+-   Verify with a test caller that GUI mute suppresses microphone audio and
+    unmute restores it.
 -   Call history.
 -   Contacts.
 -   Missed-call notifications.
@@ -1211,8 +1214,9 @@ registered over the VPN and completed one outbound call with confirmed
 two-way Bluetooth headset audio through PulseAudio on PipeWire. One incoming
 provider call was answered and reached established media and clean hangup
 with built-in audio configured. Audibility and mute/unmute on that call
-are not yet confirmed. The engine gate remains open: registration refresh,
-mute behavior, manual recording, and Secret Service integration still need
+are not yet confirmed. Mute/unmute listening verification is deferred to
+Milestone 4 GUI acceptance. The engine gate remains open: registration
+refresh, manual recording, and Secret Service integration still need
 validation.
 
 The Cargo workspace now contains the engine-independent `voip-domain`
@@ -1226,9 +1230,12 @@ expected baresip process ID, pins the connection to the current unique bus
 owner, and rejects signals from other senders. A private-session-bus mock
 test verifies owner checks, event delivery, timeouts, and owner replacement.
 A separate live loopback test on installed CachyOS baresip verifies dial,
-answer, hangup, and caller restart with test-managed children. The harness
+answer, hangup, and caller restart. It now uses the `BaresipProcess`
+supervisor for bounded control readiness, startup-timeout cleanup, and
+clean shutdown. The supervisor owns the child but not bus creation or
+configuration, and does not automatically restart the engine. The harness
 binds outgoing IDs in a controlled flow; production dial correlation, busy
-rejection, ambiguous-event reconciliation, supervision, and bus access
+rejection, ambiguous-event reconciliation, restart policy, and bus access
 policy still need implementation or validation. UI integration is not
 implemented.
 
