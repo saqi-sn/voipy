@@ -1219,9 +1219,12 @@ Milestone 4 GUI acceptance. A test-only custom filter verified manual
 start/stop, two-sided synthetic audio, WAV conversion after hangup, and
 readable partial tracks after an engine crash. On the synthetic PCMU path,
 mute silenced the recorded transmit samples without silencing receive,
-and unmute restored the transmit tone. Hold behavior is still unverified. The engine gate remains
-open: the production recording path, registration refresh, and Secret
-Service integration still need validation.
+and unmute restored the transmit tone. Local hold still captured the
+local tone while receive stopped appending; after resume, both tracks
+captured their expected tones again. Production recording must not rely
+on SIP hold to suppress local capture. The engine gate remains open: the
+production recording path, registration refresh, and Secret Service
+integration still need validation.
 
 The Cargo workspace now contains the engine-independent `voip-domain`
 crate. It checks per-call lifecycle transitions, reserves the sole call

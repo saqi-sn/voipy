@@ -60,10 +60,21 @@ fn segment(dir: &Path, id: u32) -> [std::path::PathBuf; 2] {
 }
 
 async fn wait_for_samples(files: &[std::path::PathBuf; 2]) {
+    wait_for_new_samples(files, [0; 2]).await;
+}
+
+fn track_lengths(files: &[std::path::PathBuf; 2]) -> [u64; 2] {
+    files
+        .each_ref()
+        .map(|file| fs::metadata(file).unwrap().len())
+}
+
+async fn wait_for_new_samples(files: &[std::path::PathBuf; 2], offsets: [u64; 2]) {
     ready(async || {
         files
             .iter()
-            .all(|file| fs::metadata(file).is_ok_and(|m| m.len() >= 16_000))
+            .zip(offsets)
+            .all(|(file, offset)| fs::metadata(file).is_ok_and(|m| m.len() >= offset + 16_000))
             .then_some(())
     })
     .await;
@@ -101,17 +112,7 @@ async fn verify_mute(control: &BaresipControl, files: &[std::path::PathBuf; 2]) 
             .invoke(if muted { "mute yes" } else { "mute no" })
             .await
             .unwrap();
-        let offsets = files
-            .each_ref()
-            .map(|file| fs::metadata(file).unwrap().len());
-        ready(async || {
-            files
-                .iter()
-                .zip(offsets)
-                .all(|(file, offset)| fs::metadata(file).is_ok_and(|m| m.len() >= offset + 16_000))
-                .then_some(())
-        })
-        .await;
+        wait_for_new_samples(files, track_lengths(files)).await;
 
         let [tx, rx] = files.each_ref().map(|file| fs::read(file).unwrap());
         if muted {
@@ -125,6 +126,32 @@ async fn verify_mute(control: &BaresipControl, files: &[std::path::PathBuf; 2]) 
         }
         verify_tone(&rx, 660., 440.);
     }
+}
+
+async fn verify_hold(
+    caller: &BaresipControl,
+    callee: &mut BaresipControl,
+    files: &[std::path::PathBuf; 2],
+) {
+    caller.invoke("hold").await.unwrap();
+    event(callee, Kind::PeerHold).await;
+    // Let the SDP exchange finish and queued receive frames drain before sampling.
+    sleep(Duration::from_millis(500)).await;
+    let [tx_offset, rx_offset] = track_lengths(files);
+    ready(async || (track_lengths(files)[0] >= tx_offset + 16_000).then_some(())).await;
+    assert_eq!(
+        track_lengths(files)[1],
+        rx_offset,
+        "receive track grew during hold"
+    );
+    let tx = fs::read(&files[0]).unwrap();
+    verify_tone(&tx[usize::try_from(tx_offset).unwrap()..], 440., 660.);
+
+    caller.invoke("resume").await.unwrap();
+    event(callee, Kind::PeerResume).await;
+    wait_for_new_samples(files, track_lengths(files)).await;
+    verify_tone(&fs::read(&files[0]).unwrap(), 440., 660.);
+    verify_tone(&fs::read(&files[1]).unwrap(), 660., 440.);
 }
 
 fn verify_segment(files: &[std::path::PathBuf; 2], finalize: bool) {
@@ -207,6 +234,7 @@ fn manual_recording_stop_hangup_and_crash() {
             wait_for_samples(&first).await;
             verify_tone(&fs::read(&first[0]).unwrap(), 440., 660.);
             verify_mute(&caller, &first).await;
+            verify_hold(&caller, &mut callee, &first).await;
             assert_eq!(
                 caller.invoke("voipy_rec_stop").await.unwrap().trim(),
                 "recording stopped"
