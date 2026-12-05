@@ -1,6 +1,6 @@
-# Linux VoIP Desktop --- Product & Technical Specification
+# Voipy --- Product & Technical Specification
 
-**Working name:** `voip`\
+**Application name:** Voipy\
 **Status:** Engine proof-of-concept in progress; call domain implementation started\
 **Target platform:** Arch Linux first\
 **UI:** GTK4 + Relm4\
@@ -1011,8 +1011,8 @@ potential call charges and never place unattended external test calls.
 
 -   Review the V1 scope decisions and failure-handling contracts.
 -   Accept the proof-of-concept checklist and permitted test environment.
--   Choose project identity, license, and ownership of release decisions
-    before packaging; these are not inferred from the working name.
+-   The display name is Voipy. Choose the technical application identity,
+    license, and ownership of release decisions before packaging.
 
 **Exit criterion:** scope and proof-of-concept requirements are approved.
 Documentation edits alone do not authorize implementation or live calls.
@@ -1232,8 +1232,11 @@ test verifies owner checks, event delivery, timeouts, and owner replacement.
 A separate live loopback test on installed CachyOS baresip verifies dial,
 answer, hangup, and caller restart. It now uses the `BaresipProcess`
 supervisor for bounded control readiness, startup-timeout cleanup, and
-clean shutdown. The supervisor owns the child but not bus creation or
-configuration, and does not automatically restart the engine. The harness
+clean shutdown. The same test verifies that the supervisor observes a
+SIGKILL during a connected call, the coordinator ends the interrupted call,
+and the old control connection cannot reach a manually restarted engine.
+The supervisor owns the child but not bus creation or configuration, and
+does not automatically restart the engine. The harness
 binds outgoing IDs in a controlled flow; production dial correlation, busy
 rejection, ambiguous-event reconciliation, restart policy, and bus access
 policy still need implementation or validation. UI integration is not

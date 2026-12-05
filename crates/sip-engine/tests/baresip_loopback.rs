@@ -1,5 +1,9 @@
-use std::{fs, net::UdpSocket, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs, net::UdpSocket, os::unix::process::ExitStatusExt, path::Path, process::Stdio,
+    time::Duration,
+};
 
+use rustix::process::{Pid, Signal, kill_process};
 use tokio::{
     process::{Child, Command},
     time::{sleep, timeout},
@@ -90,6 +94,31 @@ module_app ctrl_dbus.so
         control
     }
 
+    async fn crash(&mut self) {
+        let address: zbus::Address = self.address.parse().unwrap();
+        let conn = zbus::connection::Builder::address(address)
+            .build()
+            .await
+            .unwrap();
+        let bus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+        let owner = bus
+            .get_name_owner("com.github.Baresip".try_into().unwrap())
+            .await
+            .unwrap();
+        let pid = bus
+            .get_connection_unix_process_id(owner.as_ref().into())
+            .await
+            .unwrap();
+        kill_process(
+            Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+            Signal::KILL,
+        )
+        .unwrap();
+        let mut child = self.child.take().unwrap();
+        let status = timeout(DEADLINE, child.wait()).await.unwrap().unwrap();
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+    }
+
     async fn stop(&mut self) {
         let child = self.child.take().unwrap();
         let status = timeout(DEADLINE * 2, child.shutdown(DEADLINE))
@@ -118,7 +147,7 @@ async fn event(control: &mut BaresipControl, kind: Kind) -> BaresipCallEvent {
 
 #[test]
 #[ignore = "requires installed baresip and its CachyOS/Arch modules plus dbus-daemon"]
-fn live_loopback_dial_answer_hangup_and_restart() {
+fn live_loopback_call_lifecycle_and_engine_recovery() {
     assert!(Path::new("/usr/lib/baresip/modules/ctrl_dbus.so").exists());
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -199,10 +228,60 @@ fn live_loopback_dial_answer_hangup_and_restart() {
                 Err(CallError::WrongSession)
             );
             assert_eq!(fresh.active().unwrap().engine_key(), Some(&new_dial.key));
-            replacement.invoke("hangup").await.unwrap();
-            let closed = event(&mut replacement, Kind::Lifecycle(CallEvent::Ended)).await;
+            let ringing = event(&mut callee, Kind::Incoming).await;
+            assert_eq!(ringing.key.call_id, new_dial.key.call_id);
+            assert_eq!(incoming.admit_incoming(4, ringing.key.clone()), Ok(true));
+            callee.invoke("hangup").await.unwrap();
+            for (control, calls, expected_key) in [
+                (&mut replacement, &mut fresh, &new_dial.key),
+                (&mut callee, &mut incoming, &ringing.key),
+            ] {
+                let closed = event(control, Kind::Lifecycle(CallEvent::Ended)).await;
+                assert_eq!(&closed.key, expected_key);
+                assert!(matches!(
+                    calls.apply(&closed.key, CallEvent::Ended),
+                    Ok(EventEffect::Ended(_))
+                ));
+                assert!(calls.active().is_none());
+            }
+            fresh.reserve_outgoing(5).unwrap();
+            replacement
+                .invoke(&format!("dial sip:bob@127.0.0.1:{bob_port}"))
+                .await
+                .unwrap();
+            let interrupted = event(&mut replacement, Kind::Outgoing).await;
+            fresh.bind_outgoing(5, interrupted.key.clone()).unwrap();
+            let remote = event(&mut callee, Kind::Incoming).await;
+            assert_eq!(remote.key.call_id, interrupted.key.call_id);
+            assert_eq!(incoming.admit_incoming(6, remote.key.clone()), Ok(true));
+            callee.invoke("accept").await.unwrap();
+            for (control, calls) in [(&mut replacement, &mut fresh), (&mut callee, &mut incoming)] {
+                let connected = event(control, Kind::Lifecycle(CallEvent::Connected)).await;
+                assert_eq!(
+                    calls.apply(&connected.key, CallEvent::Connected),
+                    Ok(EventEffect::Changed(CallState::Connected))
+                );
+            }
+
+            timeout(DEADLINE, alice.crash()).await.unwrap();
+            let ended = fresh.engine_exited().unwrap();
+            assert_eq!(ended.id(), 5);
+            assert_eq!(ended.engine_key(), Some(&interrupted.key));
+            assert_eq!(ended.state(), CallState::Ended);
+
+            let recovered = alice.start("alice-3").await;
+            assert!(recovered.invoke("reginfo").await.is_ok());
+            assert_eq!(
+                replacement.invoke("reginfo").await,
+                Err(TransportError::Bus)
+            );
+
+            // The surviving peer may still hold the dialog after an abrupt exit.
+            callee.invoke("hangup").await.unwrap();
+            let closed = event(&mut callee, Kind::Lifecycle(CallEvent::Ended)).await;
+            assert_eq!(closed.key, remote.key);
             assert!(matches!(
-                fresh.apply(&closed.key, CallEvent::Ended),
+                incoming.apply(&closed.key, CallEvent::Ended),
                 Ok(EventEffect::Ended(_))
             ));
             alice.stop().await;
