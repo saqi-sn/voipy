@@ -251,7 +251,29 @@ fn manual_recording_stop_hangup_and_crash() {
             );
             verify_segment(&first, true);
 
-            let second = segment(alice.config.path(), 2);
+            // Pre-create the receive path so opening it fails after transmit was opened.
+            let failed = segment(alice.config.path(), 2);
+            let marker = b"existing recording data";
+            fs::write(&failed[1], marker).unwrap();
+            assert_eq!(
+                caller.invoke("voipy_rec_start").await.unwrap().trim(),
+                "recording failed"
+            );
+            // Give the connected call time to deliver more audio before checking rollback.
+            sleep(Duration::from_millis(250)).await;
+            assert!(fs::read(&failed[0]).unwrap().is_empty());
+            assert_eq!(fs::read(&failed[1]).unwrap(), marker);
+            assert_eq!(
+                caller.invoke("voipy_rec_stop").await.unwrap().trim(),
+                "recording failed"
+            );
+            assert!(
+                failed
+                    .iter()
+                    .all(|file| !file.with_extension("wav").exists())
+            );
+
+            let second = segment(alice.config.path(), 3);
             assert_eq!(
                 caller.invoke("voipy_rec_start").await.unwrap().trim(),
                 "recording started"
@@ -274,7 +296,7 @@ fn manual_recording_stop_hangup_and_crash() {
             );
 
             connect(&mut caller, &mut callee, bob_port).await;
-            let interrupted = segment(alice.config.path(), 3);
+            let interrupted = segment(alice.config.path(), 4);
             assert_eq!(
                 caller.invoke("voipy_rec_start").await.unwrap().trim(),
                 "recording started"
