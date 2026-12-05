@@ -186,6 +186,53 @@ fn verify_segment(files: &[std::path::PathBuf; 2], finalize: bool) {
     }
 }
 
+async fn verify_receive_disk_full(control: &BaresipControl, files: &[std::path::PathBuf; 2]) {
+    assert_eq!(
+        control.invoke("voipy_rec_start").await.unwrap().trim(),
+        "recording started"
+    );
+    wait_for_samples(files).await;
+    let before = files.each_ref().map(|file| fs::read(file).unwrap());
+
+    assert_eq!(
+        control.invoke("voipy_rec_fail_rx").await.unwrap().trim(),
+        "receive ENOSPC armed"
+    );
+    ready(async || {
+        let result = control.invoke("voipy_rec_fail_rx").await.unwrap();
+        match result.trim() {
+            "receive ENOSPC armed" => None,
+            "receive ENOSPC injected" => Some(()),
+            other => panic!("unexpected receive fault status: {other}"),
+        }
+    })
+    .await;
+
+    let frozen = files.each_ref().map(|file| fs::read(file).unwrap());
+    for (partial, prefix) in frozen.iter().zip(&before) {
+        assert!(partial.starts_with(prefix), "captured PCM was modified");
+    }
+    verify_segment(files, false);
+    // Check that the write error, not the stop command, froze both tracks.
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        track_lengths(files),
+        frozen.each_ref().map(|pcm| pcm.len() as u64)
+    );
+    assert_eq!(
+        control.invoke("voipy_rec_stop").await.unwrap().trim(),
+        "recording failed"
+    );
+    for (file, pcm) in files.iter().zip(frozen) {
+        assert!(
+            fs::read(file).unwrap() == pcm,
+            "{} changed after the fault",
+            file.display()
+        );
+        assert!(!file.with_extension("wav").exists());
+    }
+}
+
 async fn connect(caller: &mut BaresipControl, callee: &mut BaresipControl, port: u16) {
     caller
         .invoke(&format!("dial sip:bob@127.0.0.1:{port}"))
@@ -273,7 +320,11 @@ fn manual_recording_stop_hangup_and_crash() {
                     .all(|file| !file.with_extension("wav").exists())
             );
 
-            let second = segment(alice.config.path(), 3);
+            let disk_full = segment(alice.config.path(), 3);
+            verify_receive_disk_full(&caller, &disk_full).await;
+
+            // Restart recording without redialing or restarting either peer.
+            let second = segment(alice.config.path(), 4);
             assert_eq!(
                 caller.invoke("voipy_rec_start").await.unwrap().trim(),
                 "recording started"
@@ -296,7 +347,7 @@ fn manual_recording_stop_hangup_and_crash() {
             );
 
             connect(&mut caller, &mut callee, bob_port).await;
-            let interrupted = segment(alice.config.path(), 4);
+            let interrupted = segment(alice.config.path(), 5);
             assert_eq!(
                 caller.invoke("voipy_rec_start").await.unwrap().trim(),
                 "recording started"

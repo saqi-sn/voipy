@@ -13,6 +13,7 @@ static const struct audio *connected;
 static int files[2] = {-1, -1};
 static unsigned segment;
 static bool failed;
+static enum { FAULT_OFF, FAULT_ARMED, FAULT_INJECTED } rx_fault;
 static char directory[512];
 
 /* Called with lock held. Keep partials for inspection even on failure. */
@@ -38,6 +39,7 @@ static int start_cmd(struct re_printf *pf, void *arg)
 	else if (connected) {
 		++segment;
 		failed = false;
+		rx_fault = FAULT_OFF;
 		for (size_t i = 0; i < RE_ARRAY_SIZE(files); ++i) {
 			char path[600];
 			snprintf(path, sizeof(path), "%s/%u-%s.pcm.partial",
@@ -64,6 +66,19 @@ static int stop_cmd(struct re_printf *pf, void *arg)
 	stop();
 	const char *result = failed ? "recording failed\n" :
 		(active ? "recording stopped\n" : "not recording\n");
+	pthread_mutex_unlock(&lock);
+	return re_hprintf(pf, "%s", result);
+}
+
+/* Idempotently arm the next receive write and report when it has failed. */
+static int fail_rx_cmd(struct re_printf *pf, void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&lock);
+	if (rx_fault == FAULT_OFF && files[1] >= 0)
+		rx_fault = FAULT_ARMED;
+	const char *result = rx_fault == FAULT_INJECTED ? "receive ENOSPC injected\n" :
+		(rx_fault == FAULT_ARMED ? "receive ENOSPC armed\n" : "not recording\n");
 	pthread_mutex_unlock(&lock);
 	return re_hprintf(pf, "%s", result);
 }
@@ -105,11 +120,21 @@ static int N##_update(struct aufilt_##T##_st **out, void **ctx, \
 DIRECTION(enc, tx)
 DIRECTION(dec, rx)
 
+/* Called with lock held. Inject the same result as a failed write(2). */
+static ssize_t write_track(size_t direction, const char *data, size_t size)
+{
+	if (direction == 1 && rx_fault == FAULT_ARMED) {
+		rx_fault = FAULT_INJECTED;
+		errno = ENOSPC;
+		return -1;
+	}
+	return write(files[direction], data, size);
+}
+
 static void capture(const struct audio *audio, size_t direction, const struct auframe *frame)
 {
 	pthread_mutex_lock(&lock);
-	int fd = files[direction];
-	if (connected == audio && fd >= 0) {
+	if (connected == audio && files[direction] >= 0) {
 		if (frame->fmt != AUFMT_S16LE || frame->srate != 8000 || frame->ch != 1) {
 			failed = true;
 		}
@@ -117,7 +142,7 @@ static void capture(const struct audio *audio, size_t direction, const struct au
 			const char *data = frame->sampv;
 			size_t remaining = auframe_size(frame);
 			while (remaining) {
-				ssize_t n = write(fd, data, remaining);
+				ssize_t n = write_track(direction, data, remaining);
 				if (n < 0 && errno == EINTR)
 					continue;
 				if (n <= 0) {
@@ -153,6 +178,7 @@ static struct aufilt filter = {
 static const struct cmd commands[] = {
 	{"voipy_rec_start", 0, 0, "Start PoC recording", start_cmd},
 	{"voipy_rec_stop", 0, 0, "Stop PoC recording", stop_cmd},
+	{"voipy_rec_fail_rx", 0, 0, "Inject receive ENOSPC in PoC recording", fail_rx_cmd},
 };
 
 static int module_init(void)
