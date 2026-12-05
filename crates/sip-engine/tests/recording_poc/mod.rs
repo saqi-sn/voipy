@@ -95,6 +95,38 @@ fn verify_tone(pcm: &[u8], expected: f64, other: f64) {
     );
 }
 
+async fn verify_mute(control: &BaresipControl, files: &[std::path::PathBuf; 2]) {
+    for muted in [true, false] {
+        control
+            .invoke(if muted { "mute yes" } else { "mute no" })
+            .await
+            .unwrap();
+        let offsets = files
+            .each_ref()
+            .map(|file| fs::metadata(file).unwrap().len());
+        ready(async || {
+            files
+                .iter()
+                .zip(offsets)
+                .all(|(file, offset)| fs::metadata(file).is_ok_and(|m| m.len() >= offset + 16_000))
+                .then_some(())
+        })
+        .await;
+
+        let [tx, rx] = files.each_ref().map(|file| fs::read(file).unwrap());
+        if muted {
+            // Use a fresh half-second window, leaving time for in-flight frames to clear.
+            assert!(
+                tx[tx.len() - 8_000..].iter().all(|&byte| byte == 0),
+                "muted transmit recording contained nonzero samples"
+            );
+        } else {
+            verify_tone(&tx, 440., 660.);
+        }
+        verify_tone(&rx, 660., 440.);
+    }
+}
+
 fn verify_segment(files: &[std::path::PathBuf; 2], finalize: bool) {
     for (i, file) in files.iter().enumerate() {
         let pcm = fs::read(file).unwrap();
@@ -173,6 +205,8 @@ fn manual_recording_stop_hangup_and_crash() {
                 "recording started"
             );
             wait_for_samples(&first).await;
+            verify_tone(&fs::read(&first[0]).unwrap(), 440., 660.);
+            verify_mute(&caller, &first).await;
             assert_eq!(
                 caller.invoke("voipy_rec_stop").await.unwrap().trim(),
                 "recording stopped"

@@ -1217,7 +1217,9 @@ with built-in audio configured. Audibility and mute/unmute on that call
 are not yet confirmed. Mute/unmute listening verification is deferred to
 Milestone 4 GUI acceptance. A test-only custom filter verified manual
 start/stop, two-sided synthetic audio, WAV conversion after hangup, and
-readable partial tracks after an engine crash. The engine gate remains
+readable partial tracks after an engine crash. On the synthetic PCMU path,
+mute silenced the recorded transmit samples without silencing receive,
+and unmute restored the transmit tone. Hold behavior is still unverified. The engine gate remains
 open: the production recording path, registration refresh, and Secret
 Service integration still need validation.
 
