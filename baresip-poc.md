@@ -1,6 +1,6 @@
 # Milestone 1: baresip proof-of-concept evidence
 
-**Status: in progress.** Package inventory, private D-Bus startup/restart, basic loopback calling, and one answered outbound provider call are verified on the CachyOS build. The outbound call opened Bluetooth headset playback and capture through PulseAudio on PipeWire; the tester confirmed speech was audible in both directions. The loopback test used temporary, credential-free accounts. The provider call used the host's installed packages and did not enable recording.
+**Status: in progress.** Package inventory, private D-Bus startup/restart, basic loopback calling, and one answered provider call in each direction are verified on the CachyOS build. The outbound call opened Bluetooth headset playback and capture through PulseAudio on PipeWire; the tester confirmed speech was audible in both directions. The loopback test used temporary, credential-free accounts. The provider call used the host's installed packages and did not enable recording.
 
 ## Observations
 
@@ -15,8 +15,8 @@
 | Engine audio modules | Pulse streams verified in a provider call; native PipeWire initialized | Native PipeWire connected (headers 1.6.11, runtime 1.6.12), and Pulse initialized. Both registered an audio source and player. Pulse opened uncorked playback and capture streams using the configured Bluetooth headset. The tester confirmed speech was audible in both directions; hotplug remains untested. |
 | Manual recording with stock `sndfile` | Unsupported by the inspected upstream module | The version-pinned source registers an audio filter that writes separate encoder and decoder WAV files as frames arrive. It exposes no manual start/stop command. Package runtime behavior, other recording approaches, and failure handling still need testing. Do not load this module in ordinary calling as a substitute for manual recording. |
 | Loopback calling and synthetic media | Verified as detailed below | Two local peers dialed, answered, exchanged PCMU RTP, held/resumed, sent DTMF, hung up, and declined a second call. The test only checked mute command acknowledgement, not sample suppression. No physical audio device was used. |
-| Provider registration | Verified on two runs | The dedicated test account emitted `REGISTER_OK` on the VPN in both the registration-only and outbound-call tests, using the verified CachyOS build with no outbound proxy. Both temporary engines exited with status 0. Registration refresh and registrar acknowledgement of unregister were not tested. |
-| Provider calls and credential integration | Outbound call verified once | The dedicated test account registered over `tun0`. One authorized outbound call reached `CALL_PROGRESS`, `CALL_RTPESTAB`, `CALL_ESTABLISHED`, and `CALL_CLOSED`. The engine reported PCMU transmit and receive pipelines and 741 transmitted packets at the sample point. Both PulseAudio streams were uncorked, and the tester confirmed speech was audible in both directions. Receive packet counts were not captured; incoming calls and production Secret Service integration remain unverified. |
+| Provider registration | Verified on three runs | The dedicated test account emitted `REGISTER_OK` on the VPN in the registration-only, outbound-call, and incoming-call tests, using the verified CachyOS build with no outbound proxy. The temporary engines exited with status 0. Registration refresh and registrar acknowledgement of unregister were not tested. |
+| Provider calls and credential integration | One connected call verified in each direction | The dedicated test account registered over `tun0`. One authorized outbound call reached `CALL_PROGRESS`, `CALL_RTPESTAB`, `CALL_ESTABLISHED`, and `CALL_CLOSED`. The engine reported PCMU transmit and receive pipelines and 741 transmitted packets at the sample point. Both PulseAudio streams were uncorked, and the tester confirmed speech was audible in both directions. Receive packet counts were not captured. The incoming call connected and ended as described below. Production Secret Service integration remains unverified. |
 
 ## Control interface findings from upstream v4.6.0
 
@@ -60,6 +60,8 @@ The registrar resolved over IPv4 and its route selected `tun0`. The registration
 
 The outbound provider test used installed CachyOS `baresip` `4.6.0-4.1` and `libre` `4.6.0-2.1`, a temporary private configuration, and a private D-Bus session. Baresip exited with status 0 and the temporary configuration was removed. No call recording, destination number, or raw SIP trace is retained in this report.
 
-Test mute behavior on the declared audio baseline. Also test incoming provider calls and registration refresh. Use only synthetic or consented material for recording tests.
+The incoming provider test registered over `tun0` and observed `CALL_INCOMING`, `CALL_ESTABLISHED`, `CALL_RTPESTAB`, and `CALL_CLOSED`. The harness answered through the private D-Bus control interface and used PulseAudio on PipeWire with the built-in audio devices. The engine exited with status 0. No recording was enabled.
+
+The harness detected the expected acknowledgement for `mute yes`, but did not detect the expected `unmuted` text for `mute no`. The raw command output was not retained, so this does not establish whether the unmute action succeeded. Incoming-call audibility and the mute/unmute sequence still need explicit listening confirmation. Registration refresh also remains untested. Use only synthetic or consented material for recording tests.
 
 **Gate decision:** not passed. No daemon or GTK implementation should rely on unverified engine behavior.

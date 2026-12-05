@@ -1208,9 +1208,11 @@ Milestone 1 evidence gathering is in progress; see [the proof-of-concept
 report](baresip-poc.md). Private D-Bus startup/restart and basic loopback
 calling with synthetic media have been verified. A dedicated test account
 registered over the VPN and completed one outbound call with confirmed
-two-way Bluetooth headset audio through PulseAudio on PipeWire. The engine
-gate remains open: incoming provider calls, registration refresh, mute
-behavior, manual recording, and Secret Service integration still need
+two-way Bluetooth headset audio through PulseAudio on PipeWire. One incoming
+provider call was answered and reached established media and clean hangup
+with built-in audio configured. Audibility and mute/unmute on that call
+are not yet confirmed. The engine gate remains open: registration refresh,
+mute behavior, manual recording, and Secret Service integration still need
 validation.
 
 The Cargo workspace now contains the engine-independent `voip-domain`
