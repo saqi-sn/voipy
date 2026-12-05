@@ -1,0 +1,231 @@
+use super::*;
+use std::{f64::consts::TAU, os::unix::fs::symlink};
+
+fn install_filter(peer: &Peer) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/voipy_record_poc.c");
+    let dir = peer.config.path();
+    let modules = dir.join("modules");
+    fs::create_dir(&modules).unwrap();
+    for module in ["g711", "ausine", "aubridge", "account", "menu", "ctrl_dbus"] {
+        let file = format!("{module}.so");
+        symlink(
+            Path::new("/usr/lib/baresip/modules").join(&file),
+            modules.join(file),
+        )
+        .unwrap();
+    }
+    let pkg = std::process::Command::new("pkg-config")
+        .args(["--cflags", "libre"])
+        .output()
+        .unwrap();
+    assert!(
+        pkg.status.success(),
+        "pkg-config could not locate libre headers"
+    );
+    assert!(
+        std::process::Command::new("cc")
+            .args([
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fPIC",
+                "-shared",
+                "-pthread"
+            ])
+            .args(std::str::from_utf8(&pkg.stdout).unwrap().split_whitespace())
+            .arg(&source)
+            .arg("-o")
+            .arg(modules.join("voipy_record_poc.so"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let config = fs::read_to_string(dir.join("config")).unwrap().replace(
+        "module_path /usr/lib/baresip/modules",
+        &format!("module_path {}", modules.display()),
+    );
+    fs::write(
+        dir.join("config"),
+        format!(
+            "{config}module voipy_record_poc.so\nvoipy_record_dir {}\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn segment(dir: &Path, id: u32) -> [std::path::PathBuf; 2] {
+    ["tx", "rx"].map(|direction| dir.join(format!("{id}-{direction}.pcm.partial")))
+}
+
+async fn wait_for_samples(files: &[std::path::PathBuf; 2]) {
+    ready(async || {
+        files
+            .iter()
+            .all(|file| fs::metadata(file).is_ok_and(|m| m.len() >= 16_000))
+            .then_some(())
+    })
+    .await;
+}
+
+fn verify_tone(pcm: &[u8], expected: f64, other: f64) {
+    assert!(pcm.len() >= 16_000 && pcm.len().is_multiple_of(2));
+    let samples: Vec<_> = pcm
+        .chunks_exact(2)
+        .rev()
+        .take(4000)
+        .map(|pair| f64::from(i16::from_le_bytes([pair[0], pair[1]])))
+        .collect();
+    let amplitude = |hz: f64| {
+        let (sin, cos) = samples
+            .iter()
+            .enumerate()
+            .fold((0., 0.), |(sin, cos), (i, sample)| {
+                let phase = TAU * hz * i as f64 / 8000.;
+                (sin + sample * phase.sin(), cos + sample * phase.cos())
+            });
+        2. * sin.hypot(cos) / samples.len() as f64
+    };
+    assert!(
+        amplitude(expected) > 100. && amplitude(expected) > 8. * amplitude(other),
+        "expected {expected} Hz, got amplitudes {} and {}",
+        amplitude(expected),
+        amplitude(other)
+    );
+}
+
+fn verify_segment(files: &[std::path::PathBuf; 2], finalize: bool) {
+    for (i, file) in files.iter().enumerate() {
+        let pcm = fs::read(file).unwrap();
+        let [expected, other] = if i == 0 { [440., 660.] } else { [660., 440.] };
+        verify_tone(&pcm, expected, other);
+        if finalize {
+            let wav = file.with_extension("wav");
+            assert!(
+                std::process::Command::new("ffmpeg")
+                    .args([
+                        "-nostdin", "-v", "error", "-n", "-f", "s16le", "-ar", "8000", "-ac", "1",
+                        "-i"
+                    ])
+                    .arg(file)
+                    .args(["-c:a", "pcm_s16le"])
+                    .arg(&wav)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(wav)
+                .args(["-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success());
+            assert_eq!(decoded.stdout, pcm);
+        }
+    }
+}
+
+async fn connect(caller: &mut BaresipControl, callee: &mut BaresipControl, port: u16) {
+    caller
+        .invoke(&format!("dial sip:bob@127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    event(callee, Kind::Incoming).await;
+    callee.invoke("accept").await.unwrap();
+    for control in [caller, callee] {
+        event(control, Kind::Lifecycle(CallEvent::Connected)).await;
+    }
+}
+
+#[test]
+#[ignore = "requires Arch/CachyOS baresip and libre headers, dbus-daemon, cc, pkg-config, and FFmpeg"]
+fn manual_recording_stop_hangup_and_crash() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let ports = [
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+            ];
+            let [alice_port, bob_port] = ports
+                .each_ref()
+                .map(|socket| socket.local_addr().unwrap().port());
+            let mut alice = Peer::new("alice", alice_port, 440).await;
+            let mut bob = Peer::new("bob", bob_port, 660).await;
+            install_filter(&alice);
+            drop(ports);
+            let mut caller = alice.start("alice").await;
+            let mut callee = bob.start("bob").await;
+            assert_eq!(
+                caller.invoke("voipy_rec_start").await.unwrap().trim(),
+                "not connected"
+            );
+            connect(&mut caller, &mut callee, bob_port).await;
+            event(&mut caller, Kind::MediaEstablished).await;
+            let first = segment(alice.config.path(), 1);
+            assert!(first.iter().all(|path| !path.exists()));
+            assert_eq!(
+                caller.invoke("voipy_rec_start").await.unwrap().trim(),
+                "recording started"
+            );
+            wait_for_samples(&first).await;
+            assert_eq!(
+                caller.invoke("voipy_rec_stop").await.unwrap().trim(),
+                "recording stopped"
+            );
+            let lengths = first
+                .each_ref()
+                .map(|path| fs::metadata(path).unwrap().len());
+            sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                first
+                    .each_ref()
+                    .map(|path| fs::metadata(path).unwrap().len()),
+                lengths
+            );
+            verify_segment(&first, true);
+
+            let second = segment(alice.config.path(), 2);
+            assert_eq!(
+                caller.invoke("voipy_rec_start").await.unwrap().trim(),
+                "recording started"
+            );
+            wait_for_samples(&second).await;
+            caller.invoke("hangup").await.unwrap();
+            for control in [&mut caller, &mut callee] {
+                event(control, Kind::Lifecycle(CallEvent::Ended)).await;
+            }
+            assert_eq!(
+                caller.invoke("voipy_rec_stop").await.unwrap().trim(),
+                "not recording"
+            );
+            verify_segment(&second, true);
+            assert_eq!(
+                first
+                    .each_ref()
+                    .map(|path| fs::metadata(path).unwrap().len()),
+                lengths
+            );
+
+            connect(&mut caller, &mut callee, bob_port).await;
+            let interrupted = segment(alice.config.path(), 3);
+            assert_eq!(
+                caller.invoke("voipy_rec_start").await.unwrap().trim(),
+                "recording started"
+            );
+            wait_for_samples(&interrupted).await;
+            timeout(DEADLINE, alice.crash()).await.unwrap();
+            verify_segment(&interrupted, false);
+            assert!(
+                interrupted
+                    .iter()
+                    .all(|file| !file.with_extension("wav").exists())
+            );
+            // The surviving dialog has no peer to acknowledge teardown.
+            timeout(DEADLINE, bob.crash()).await.unwrap();
+        });
+}

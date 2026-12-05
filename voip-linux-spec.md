@@ -1215,9 +1215,11 @@ two-way Bluetooth headset audio through PulseAudio on PipeWire. One incoming
 provider call was answered and reached established media and clean hangup
 with built-in audio configured. Audibility and mute/unmute on that call
 are not yet confirmed. Mute/unmute listening verification is deferred to
-Milestone 4 GUI acceptance. The engine gate remains open: registration
-refresh, manual recording, and Secret Service integration still need
-validation.
+Milestone 4 GUI acceptance. A test-only custom filter verified manual
+start/stop, two-sided synthetic audio, WAV conversion after hangup, and
+readable partial tracks after an engine crash. The engine gate remains
+open: the production recording path, registration refresh, and Secret
+Service integration still need validation.
 
 The Cargo workspace now contains the engine-independent `voip-domain`
 crate. It checks per-call lifecycle transitions, reserves the sole call

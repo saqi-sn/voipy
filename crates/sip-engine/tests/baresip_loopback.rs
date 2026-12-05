@@ -132,6 +132,9 @@ module_app ctrl_dbus.so
     }
 }
 
+#[path = "recording_poc/mod.rs"]
+mod recording_poc;
+
 async fn event(control: &mut BaresipControl, kind: Kind) -> BaresipCallEvent {
     timeout(DEADLINE, async {
         loop {
