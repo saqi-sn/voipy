@@ -6,4 +6,10 @@ edition.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["rt", "time"] }
 voip-domain = { path = "../domain" }
+zbus = { version = "6.6", default-features = false, features = ["proxy", "tokio"] }
+
+[dev-dependencies]
+zbus = { version = "6.6", default-features = false, features = ["service"] }
