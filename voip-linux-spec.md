@@ -1221,12 +1221,14 @@ call ID. Ended or rejected calls cannot reclaim the slot. The
 media and peer hold/resume distinct from local lifecycle transitions. Its
 D-Bus transport accepts only an explicit Unix-bus address, checks the
 expected baresip process ID, pins the connection to the current unique bus
-owner, and rejects signals from other senders. A private-session-bus test
-with a mock service verifies owner checks, event delivery, timeouts, and
-owner replacement behavior; it does not yet verify bus isolation or a live
-baresip process. The adapter still needs to associate an outgoing engine
-call ID with its dial request, route busy rejections, and reconcile
-ambiguous events. UI integration is not implemented.
+owner, and rejects signals from other senders. A private-session-bus mock
+test verifies owner checks, event delivery, timeouts, and owner replacement.
+A separate live loopback test on installed CachyOS baresip verifies dial,
+answer, hangup, and caller restart with test-managed children. The harness
+binds outgoing IDs in a controlled flow; production dial correlation, busy
+rejection, ambiguous-event reconciliation, supervision, and bus access
+policy still need implementation or validation. UI integration is not
+implemented.
 
 ------------------------------------------------------------------------
 

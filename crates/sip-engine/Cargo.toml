@@ -12,4 +12,6 @@ voip-domain = { path = "../domain" }
 zbus = { version = "6.6", default-features = false, features = ["proxy", "tokio"] }
 
 [dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
 zbus = { version = "6.6", default-features = false, features = ["service"] }
