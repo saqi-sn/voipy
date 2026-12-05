@@ -233,6 +233,91 @@ async fn verify_receive_disk_full(control: &BaresipControl, files: &[std::path::
     }
 }
 
+async fn stall_writer(caller: &BaresipControl) {
+    assert_eq!(
+        caller.invoke("voipy_rec_stall").await.unwrap().trim(),
+        "writer stall armed"
+    );
+    ready(
+        async || match caller.invoke("voipy_rec_stall").await.unwrap().trim() {
+            "writer stall armed" => None,
+            "writer stalled" => Some(()),
+            other => panic!("unexpected writer status: {other}"),
+        },
+    )
+    .await;
+}
+
+async fn verify_stalled_writer(
+    caller: &BaresipControl,
+    callee: &BaresipControl,
+    files: &[std::path::PathBuf; 2],
+    peer_files: &[std::path::PathBuf; 2],
+) {
+    for control in [caller, callee] {
+        assert_eq!(
+            control.invoke("voipy_rec_start").await.unwrap().trim(),
+            "recording started"
+        );
+    }
+    wait_for_samples(files).await;
+    wait_for_samples(peer_files).await;
+    let before = files.each_ref().map(|file| fs::read(file).unwrap());
+
+    stall_writer(caller).await;
+    let peer_rx = &peer_files[1];
+    let offset = fs::metadata(peer_rx).unwrap().len();
+    // The peer must receive new transmit PCM while the caller's writer is still stalled.
+    ready(async || (fs::metadata(peer_rx).unwrap().len() >= offset + 4_000).then_some(())).await;
+    assert_eq!(
+        caller.invoke("voipy_rec_stall").await.unwrap().trim(),
+        "writer stalled"
+    );
+    ready(
+        async || match caller.invoke("voipy_rec_stall").await.unwrap().trim() {
+            "writer stalled" => None,
+            "recording queue full" => Some(()),
+            other => panic!("unexpected writer status: {other}"),
+        },
+    )
+    .await;
+
+    let frozen = files.each_ref().map(|file| fs::read(file).unwrap());
+    for (partial, prefix) in frozen.iter().zip(&before) {
+        assert!(partial.starts_with(prefix), "captured PCM was modified");
+    }
+    verify_segment(files, false);
+    // Media on both tracks continues after overflow, while the failed files stay frozen.
+    let offsets = track_lengths(peer_files);
+    wait_for_new_samples(peer_files, offsets).await;
+    verify_tone(
+        &fs::read(&peer_files[0]).unwrap()[offsets[0] as usize..],
+        660.,
+        440.,
+    );
+    verify_tone(
+        &fs::read(peer_rx).unwrap()[offsets[1] as usize..],
+        440.,
+        660.,
+    );
+    assert_eq!(
+        caller.invoke("voipy_rec_stop").await.unwrap().trim(),
+        "recording failed: queue full"
+    );
+    assert_eq!(
+        callee.invoke("voipy_rec_stop").await.unwrap().trim(),
+        "recording stopped"
+    );
+    for (file, pcm) in files.iter().zip(frozen) {
+        assert!(
+            fs::read(file).unwrap() == pcm,
+            "{} changed after overflow",
+            file.display()
+        );
+        assert!(!file.with_extension("wav").exists());
+    }
+}
+
 async fn connect(caller: &mut BaresipControl, callee: &mut BaresipControl, port: u16) {
     caller
         .invoke(&format!("dial sip:bob@127.0.0.1:{port}"))
@@ -263,6 +348,7 @@ fn manual_recording_stop_hangup_and_crash() {
             let mut alice = Peer::new("alice", alice_port, 440).await;
             let mut bob = Peer::new("bob", bob_port, 660).await;
             install_filter(&alice);
+            install_filter(&bob);
             drop(ports);
             let mut caller = alice.start("alice").await;
             let mut callee = bob.start("bob").await;
@@ -282,9 +368,20 @@ fn manual_recording_stop_hangup_and_crash() {
             verify_tone(&fs::read(&first[0]).unwrap(), 440., 660.);
             verify_mute(&caller, &first).await;
             verify_hold(&caller, &mut callee, &first).await;
+            stall_writer(&caller).await;
+            let before_drain = track_lengths(&first);
+            sleep(Duration::from_millis(250)).await;
+            assert_eq!(track_lengths(&first), before_drain);
             assert_eq!(
                 caller.invoke("voipy_rec_stop").await.unwrap().trim(),
                 "recording stopped"
+            );
+            assert!(
+                track_lengths(&first)
+                    .into_iter()
+                    .zip(before_drain)
+                    .all(|(after, before)| after > before),
+                "clean stop did not drain queued audio on both tracks"
             );
             let lengths = first
                 .each_ref()
@@ -323,8 +420,11 @@ fn manual_recording_stop_hangup_and_crash() {
             let disk_full = segment(alice.config.path(), 3);
             verify_receive_disk_full(&caller, &disk_full).await;
 
+            let stalled = segment(alice.config.path(), 4);
+            verify_stalled_writer(&caller, &callee, &stalled, &segment(bob.config.path(), 1)).await;
+
             // Restart recording without redialing or restarting either peer.
-            let second = segment(alice.config.path(), 4);
+            let second = segment(alice.config.path(), 5);
             assert_eq!(
                 caller.invoke("voipy_rec_start").await.unwrap().trim(),
                 "recording started"
@@ -347,7 +447,7 @@ fn manual_recording_stop_hangup_and_crash() {
             );
 
             connect(&mut caller, &mut callee, bob_port).await;
-            let interrupted = segment(alice.config.path(), 5);
+            let interrupted = segment(alice.config.path(), 6);
             assert_eq!(
                 caller.invoke("voipy_rec_start").await.unwrap().trim(),
                 "recording started"
