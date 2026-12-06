@@ -458,14 +458,18 @@ stable V1 API. It never places real calls or handles credentials.
 | --- | --- | --- |
 | `GetSnapshot` | `() → (sta(ss))` | Single struct: daemon-instance UUID, revision, and active calls as `(call UUID, state)` pairs. |
 | `Dial` | `ss → s` | Request UUID and number; returns the call UUID. The fake connects immediately. Account selection is not exposed yet. |
-| `Hangup` | `s → ()` | Ends the active call matching the supplied call UUID. |
+| `SimulateIncoming` | `s → s` | Request UUID; injects a preview-only incoming call and returns its call UUID. |
+| `Answer` | `s → ()` | Connects the matching incoming call. |
+| `Decline` | `s → ()` | Ends the matching incoming call without connecting it. |
+| `Hangup` | `s → ()` | Ends the matching active call after dialing or answering. |
 
 Preview clients poll snapshots; signals, operations, accounts, and durable
 history are not implemented here. Revisions increment on visible state changes.
-Dial retries with the same request UUID and number return the same call UUID,
-even after hangup, within the same daemon instance. Reusing the request UUID
-with a different number returns `Conflict`. The preview retains up to 1024
-accepted dial requests and rejects new ones rather than evicting retry records.
+Dial and incoming simulation retries with the same request UUID and arguments
+return the same call UUID, even after the call ends, within the same daemon
+instance. Reusing the request UUID with a different action or number returns
+`Conflict`. A different request cannot claim the occupied call slot. The
+preview retains up to 1024 accepted requests rather than evicting retry records.
 Errors use `io.github.voipy.Voipy.Preview1.Error` as their namespace.
 
 Run the GTK preview from a graphical session with GTK4 development libraries
@@ -476,8 +480,10 @@ cargo run -p voip-daemon
 cargo run -p voip-gtk --features preview
 ```
 
-Enter a number, choose **Dial**, then **Hang Up**. The window polls snapshots
-without blocking the UI and reconnects when the daemon becomes available.
+Enter a number, choose **Dial**, then **Hang Up**. To try the incoming flow,
+choose **Simulate Incoming Call**, then **Answer** or **Decline**. Answering
+connects the simulated call; declining returns to idle. The window polls
+snapshots without blocking the UI and reconnects when the daemon becomes available.
 The preview feature keeps GTK system dependencies out of headless builds.
 
 To inspect the contract, use
@@ -1282,7 +1288,7 @@ integration still need validation.
 The fake-backed `voip-daemon` serves the preview calling contract in §6.0.
 A private-bus client test covers dial, snapshot, hangup, and dial retry
 deduplication. The first GTK4/Relm4 preview window uses that contract for
-number entry, simulated dial and hangup, and call status. It does not use a
+number entry, simulated outgoing and incoming calls, and call status. It does not use a
 provider account, physical audio, or recording.
 
 The Cargo workspace also contains the engine-independent `voip-domain`

@@ -16,6 +16,34 @@ enum Action {
     Refresh,
     Dial(String),
     Hangup(String),
+    SimulateIncoming,
+    Answer(String),
+    Decline(String),
+}
+
+impl Action {
+    async fn execute(self, bus: &gio::DBusConnection) -> Option<String> {
+        let (method, args, label) = match self {
+            Self::Refresh => return None,
+            Self::Dial(number) => (
+                "Dial",
+                (Uuid::new_v4().to_string(), number).to_variant(),
+                "Dial",
+            ),
+            Self::SimulateIncoming => (
+                "SimulateIncoming",
+                (Uuid::new_v4().to_string(),).to_variant(),
+                "Simulate incoming call",
+            ),
+            Self::Hangup(id) => ("Hangup", (id,).to_variant(), "Hang up"),
+            Self::Answer(id) => ("Answer", (id,).to_variant(), "Answer"),
+            Self::Decline(id) => ("Decline", (id,).to_variant(), "Decline"),
+        };
+        call(bus, method, Some(&args))
+            .await
+            .err()
+            .map(|err| format!("{label} failed: {err}"))
+    }
 }
 
 #[derive(Debug)]
@@ -24,6 +52,9 @@ enum Message {
     NumberChanged(String),
     Dial,
     Hangup,
+    SimulateIncoming,
+    Answer,
+    Decline,
     Finished {
         action_error: Option<String>,
         snapshot: Result<Snapshot, String>,
@@ -40,16 +71,24 @@ struct Dialer {
 
 impl Dialer {
     fn can_dial(&self) -> bool {
+        self.can_start_call() && !self.number.trim().is_empty()
+    }
+
+    fn can_start_call(&self) -> bool {
         !self.busy
-            && !self.number.trim().is_empty()
             && self
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.calls.is_empty())
     }
 
+    fn has_incoming_call(&self) -> bool {
+        self.active_call()
+            .is_some_and(|(_, state)| state == "incoming")
+    }
+
     fn can_hang_up(&self) -> bool {
-        !self.busy && self.active_call().is_some()
+        !self.busy && self.active_call().is_some() && !self.has_incoming_call()
     }
 
     fn active_call(&self) -> Option<&(String, String)> {
@@ -64,23 +103,7 @@ impl Dialer {
         glib::spawn_future_local(async move {
             let (action_error, snapshot) = match gio::bus_get_future(gio::BusType::Session).await {
                 Ok(bus) => {
-                    let action_error = match action {
-                        Action::Refresh => None,
-                        Action::Dial(number) => {
-                            let args = (Uuid::new_v4().to_string(), number).to_variant();
-                            call(&bus, "Dial", Some(&args))
-                                .await
-                                .err()
-                                .map(|err| format!("Dial failed: {err}"))
-                        }
-                        Action::Hangup(id) => {
-                            let args = (id,).to_variant();
-                            call(&bus, "Hangup", Some(&args))
-                                .await
-                                .err()
-                                .map(|err| format!("Hang up failed: {err}"))
-                        }
-                    };
+                    let action_error = action.execute(&bus).await;
                     let snapshot = get_snapshot(&bus).await;
                     (action_error, snapshot)
                 }
@@ -185,6 +208,35 @@ impl SimpleComponent for Dialer {
                     #[watch]
                     set_label: &model.status,
                 },
+                gtk::Box {
+                    set_spacing: 8,
+                    #[watch]
+                    set_visible: model.has_incoming_call(),
+                    #[watch]
+                    set_sensitive: !model.busy,
+                    gtk::Button {
+                        set_label: "_Answer",
+                        set_use_underline: true,
+                        set_hexpand: true,
+                        add_css_class: "suggested-action",
+                        connect_clicked => Message::Answer,
+                    },
+                    gtk::Button {
+                        set_label: "De_cline",
+                        set_use_underline: true,
+                        set_hexpand: true,
+                        connect_clicked => Message::Decline,
+                    },
+                },
+                gtk::Button {
+                    set_label: "Simulate _Incoming Call",
+                    set_use_underline: true,
+                    #[watch]
+                    set_visible: !model.has_incoming_call(),
+                    #[watch]
+                    set_sensitive: model.can_start_call(),
+                    connect_clicked => Message::SimulateIncoming,
+                },
                 gtk::Label {
                     set_xalign: 0.0,
                     set_wrap: true,
@@ -227,6 +279,18 @@ impl SimpleComponent for Dialer {
             Message::Dial if self.can_dial() => {
                 self.run(Action::Dial(self.number.trim().into()), sender);
             }
+            Message::SimulateIncoming if self.can_start_call() => {
+                self.run(Action::SimulateIncoming, sender);
+            }
+            Message::Answer | Message::Decline if !self.busy && self.has_incoming_call() => {
+                let (id, _) = self.active_call().unwrap();
+                let action = if matches!(message, Message::Answer) {
+                    Action::Answer(id.clone())
+                } else {
+                    Action::Decline(id.clone())
+                };
+                self.run(action, sender);
+            }
             Message::Hangup if self.can_hang_up() => {
                 let (id, _) = self.active_call().unwrap();
                 self.run(Action::Hangup(id.clone()), sender);
@@ -243,6 +307,9 @@ impl SimpleComponent for Dialer {
                     Ok(snapshot) => {
                         self.snapshot = Some(snapshot);
                         self.status = match self.active_call() {
+                            Some((_, state)) if state == "incoming" => {
+                                "Simulated incoming call".into()
+                            }
                             Some((_, state)) if state == "connected" => {
                                 "Simulated call connected".into()
                             }
@@ -287,6 +354,26 @@ mod tests {
                 .await
                 .unwrap();
             assert!(get_snapshot(&bus).await.unwrap().calls.is_empty());
+
+            for answer in [true, false] {
+                assert!(Action::SimulateIncoming.execute(&bus).await.is_none());
+                let incoming = get_snapshot(&bus).await.unwrap().calls;
+                let [(id, state)] = incoming.as_slice() else {
+                    panic!("expected one incoming call")
+                };
+                assert_eq!(state, "incoming");
+                if answer {
+                    assert!(Action::Answer(id.clone()).execute(&bus).await.is_none());
+                    assert_eq!(
+                        get_snapshot(&bus).await.unwrap().calls,
+                        [(id.clone(), "connected".into())]
+                    );
+                    assert!(Action::Hangup(id.clone()).execute(&bus).await.is_none());
+                } else {
+                    assert!(Action::Decline(id.clone()).execute(&bus).await.is_none());
+                }
+                assert!(get_snapshot(&bus).await.unwrap().calls.is_empty());
+            }
         });
     }
 }
