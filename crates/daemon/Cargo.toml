@@ -1,0 +1,11 @@
+[package]
+name = "voip-daemon"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
+voip-domain = { path = "../domain" }
+zbus = { version = "6.6", default-features = false, features = ["proxy", "service", "tokio"] }

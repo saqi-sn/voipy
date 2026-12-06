@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/domain", "crates/sip-engine"]
+members = ["crates/daemon", "crates/domain", "crates/gtk", "crates/sip-engine"]
 resolver = "3"
 
 [workspace.package]

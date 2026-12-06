@@ -447,6 +447,44 @@ EngineStateChanged
 Use typed, versioned data structures. Do not expose raw baresip event
 JSON as the public application API.
 
+### 6.0 Preview calling wire contract
+
+The local fake-backed daemon uses application ID and session-bus name
+`io.github.voipy.Voipy`, object path `/io/github/voipy/Voipy`, and interface
+`io.github.voipy.Voipy.Preview1`. This is a development interface, not the
+stable V1 API. It never places real calls or handles credentials.
+
+| Method | Input → output | Preview behavior |
+| --- | --- | --- |
+| `GetSnapshot` | `() → (sta(ss))` | Single struct: daemon-instance UUID, revision, and active calls as `(call UUID, state)` pairs. |
+| `Dial` | `ss → s` | Request UUID and number; returns the call UUID. The fake connects immediately. Account selection is not exposed yet. |
+| `Hangup` | `s → ()` | Ends the active call matching the supplied call UUID. |
+
+Preview clients poll snapshots; signals, operations, accounts, and durable
+history are not implemented here. Revisions increment on visible state changes.
+Dial retries with the same request UUID and number return the same call UUID,
+even after hangup, within the same daemon instance. Reusing the request UUID
+with a different number returns `Conflict`. The preview retains up to 1024
+accepted dial requests and rejects new ones rather than evicting retry records.
+Errors use `io.github.voipy.Voipy.Preview1.Error` as their namespace.
+
+Run the GTK preview from a graphical session with GTK4 development libraries
+installed. In two terminals on the same session bus, run:
+
+```sh
+cargo run -p voip-daemon
+cargo run -p voip-gtk --features preview
+```
+
+Enter a number, choose **Dial**, then **Hang Up**. The window polls snapshots
+without blocking the UI and reconnects when the daemon becomes available.
+The preview feature keeps GTK system dependencies out of headless builds.
+
+To inspect the contract, use
+`busctl --user introspect io.github.voipy.Voipy /io/github/voipy/Voipy`.
+Run the client round trip on an isolated bus with
+`dbus-run-session -- cargo test -p voip-daemon --offline -- --ignored`.
+
 ### 6.1 Required API coverage
 
 The methods above are an outline, not a complete wire contract. Before
@@ -1041,6 +1079,21 @@ safe credential handling. Missing mandatory capabilities block progress:
 approve a custom module or revise scope explicitly. Module presence alone
 is not proof of capability. No full UI implementation before this gate.
 
+### Fast path to the GTK preview
+
+1. Start the Milestone 2 calling client contract with a fake engine: a snapshot,
+   dial, and hangup over the application bus. Use this to validate a small GTK
+   preview without credentials, physical audio, or recording.
+2. In parallel, finish the Milestone 1 evidence: incoming two-way PipeWire audio,
+   device selection/hotplug, registration refresh, control access restrictions,
+   safe credential handling, and an explicit decision on the V1 recording path.
+3. Connect the same client flow to real calling through the headless daemon.
+   Complete the Milestone 2 exit criterion before full GTK settings and calling
+   work. Recording UI, playback, and the library remain Milestone 5 work.
+
+The fake-backed preview is not an engine-gate pass or the start of full GTK
+implementation. Keep unsupported functionality out of the preview.
+
 ### Milestone 2 --- Headless calling vertical slice
 
 -   Create Cargo workspace.
@@ -1226,7 +1279,13 @@ on SIP hold to suppress local capture. The engine gate remains open: the
 production recording path, registration refresh, and Secret Service
 integration still need validation.
 
-The Cargo workspace now contains the engine-independent `voip-domain`
+The fake-backed `voip-daemon` serves the preview calling contract in §6.0.
+A private-bus client test covers dial, snapshot, hangup, and dial retry
+deduplication. The first GTK4/Relm4 preview window uses that contract for
+number entry, simulated dial and hangup, and call status. It does not use a
+provider account, physical audio, or recording.
+
+The Cargo workspace also contains the engine-independent `voip-domain`
 crate. It checks per-call lifecycle transitions, reserves the sole call
 slot before dialing, and matches lifecycle events by engine session and
 call ID. Ended or rejected calls cannot reclaim the slot. The

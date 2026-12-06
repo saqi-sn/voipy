@@ -1,0 +1,16 @@
+[package]
+name = "voip-gtk"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+preview = ["dep:relm4", "dep:uuid"]
+
+[dependencies]
+relm4 = { version = "0.10", default-features = false, features = ["macros"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[[bin]]
+name = "voip-gtk"
+path = "src/main.rs"
+required-features = ["preview"]
