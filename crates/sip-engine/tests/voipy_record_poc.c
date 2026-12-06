@@ -9,7 +9,11 @@
 #include <rem.h>
 #include <baresip.h>
 
-enum { QUEUE_CAPACITY = 128, FRAME_CAPACITY = 2048 };
+enum { QUEUE_CAPACITY = 128, FRAME_CAPACITY = 2048, COMPLETION_CAPACITY = 16 };
+struct completion {
+	unsigned segment;
+	const char *result;
+};
 struct packet {
 	size_t direction, size;
 	char data[FRAME_CAPACITY];
@@ -22,7 +26,12 @@ static const struct audio *connected;
 static struct packet queue[QUEUE_CAPACITY];
 static size_t head, count;
 static unsigned segment;
+static struct completion completions[COMPLETION_CAPACITY];
+static size_t completion_head, completion_count;
 static enum { IDLE, OPENING, CAPTURING, FINISHING } state;
+static bool cancel_open;
+static enum { GATE_OFF, GATE_OPEN, GATE_CLOSE } io_gate;
+static bool io_blocked;
 static int failure;
 static bool quitting;
 static enum { FAULT_OFF, FAULT_ARMED, FAULT_INJECTED } rx_fault, stall;
@@ -65,6 +74,33 @@ static int write_packet(int fd, const struct packet *packet, bool inject)
 	return 0;
 }
 
+/* Start reserves space for both of its possible notifications. */
+static void complete(const char *result)
+{
+	completions[(completion_head + completion_count) % COMPLETION_CAPACITY] =
+		(struct completion){segment, result};
+	++completion_count;
+}
+
+static const char *terminal_result(void)
+{
+	switch (failure) {
+	case 0: return cancel_open ? "recording cancelled" : "recording stopped";
+	case ENOBUFS: return "recording failed: queue full";
+	default: return "recording failed";
+	}
+}
+
+/* Test gate at an I/O boundary. Waiting releases the queue lock just as I/O does. */
+static void wait_io_gate(bool opening)
+{
+	while (io_gate == (opening ? GATE_OPEN : GATE_CLOSE)) {
+		io_blocked = true;
+		pthread_cond_wait(&changed, &lock);
+	}
+	io_blocked = false;
+}
+
 /* The worker owns both descriptors. Never hold the queue lock across I/O. */
 static void *writer(void *arg)
 {
@@ -74,15 +110,19 @@ static void *writer(void *arg)
 	while (!quitting) {
 		if (state == OPENING) {
 			unsigned id = segment;
+			wait_io_gate(true);
+			bool cancelled = cancel_open;
 			pthread_mutex_unlock(&lock);
-			int err = open_tracks(files, id);
+			int err = cancelled ? 0 : open_tracks(files, id);
 			pthread_mutex_lock(&lock);
 			failure = err;
-			state = err ? FINISHING : CAPTURING;
-			pthread_cond_broadcast(&changed);
+			state = failure || cancel_open ? FINISHING : CAPTURING;
+			if (state == CAPTURING)
+				complete("recording started");
 		}
 		else if (state == FINISHING && (failure || !count)) {
 			count = 0;
+			wait_io_gate(false);
 			pthread_mutex_unlock(&lock);
 			int err = 0;
 			for (size_t i = 0; i < RE_ARRAY_SIZE(files); ++i) {
@@ -93,6 +133,7 @@ static void *writer(void *arg)
 			pthread_mutex_lock(&lock);
 			if (!failure)
 				failure = err;
+			complete(terminal_result());
 			state = IDLE;
 			pthread_cond_broadcast(&changed);
 		}
@@ -124,50 +165,66 @@ static void *writer(void *arg)
 	return NULL;
 }
 
-/* Control path only: stop accepting frames, drain on success, and await close. */
-static void stop(void)
+static void request_stop(void)
 {
-	if (state == CAPTURING) {
+	if (state == OPENING)
+		cancel_open = true;
+	else if (state == CAPTURING)
 		state = FINISHING;
-		pthread_cond_broadcast(&changed);
-	}
-	while (state != IDLE)
-		pthread_cond_wait(&changed, &lock);
+	pthread_cond_broadcast(&changed);
 }
 
 static int start_cmd(struct re_printf *pf, void *arg)
 {
 	(void)arg;
-	const char *result = "not connected\n";
+	const char *rejection = NULL;
+	unsigned id = 0;
 	pthread_mutex_lock(&lock);
-	if (state != IDLE) {
-		result = "already recording\n";
-	}
-	else if (connected) {
-		++segment;
+	if (!connected)
+		rejection = "not connected";
+	else if (state != IDLE)
+		rejection = "recording busy";
+	else if (completion_count > COMPLETION_CAPACITY - 2)
+		rejection = "recording completions pending";
+	else {
+		id = ++segment;
 		failure = 0;
+		cancel_open = false;
 		rx_fault = stall = FAULT_OFF;
 		state = OPENING;
 		pthread_cond_broadcast(&changed);
-		while (state == OPENING || state == FINISHING)
-			pthread_cond_wait(&changed, &lock);
-		result = failure ? "recording failed\n" : "recording started\n";
 	}
 	pthread_mutex_unlock(&lock);
-	return re_hprintf(pf, "%s", result);
+	return rejection ? re_hprintf(pf, "%s\n", rejection) :
+		re_hprintf(pf, "%u start requested\n", id);
 }
 
 static int stop_cmd(struct re_printf *pf, void *arg)
 {
 	(void)arg;
 	pthread_mutex_lock(&lock);
-	bool active = state == CAPTURING;
-	stop();
-	const char *result = failure == ENOBUFS ? "recording failed: queue full\n" :
-		failure ? "recording failed\n" :
-		(active ? "recording stopped\n" : "not recording\n");
+	bool active = state != IDLE;
+	unsigned id = segment;
+	if (active)
+		request_stop();
 	pthread_mutex_unlock(&lock);
-	return re_hprintf(pf, "%s", result);
+	return active ? re_hprintf(pf, "%u stop requested\n", id) :
+		re_hprintf(pf, "not recording\n");
+}
+
+static int next_cmd(struct re_printf *pf, void *arg)
+{
+	(void)arg;
+	struct completion next = {0};
+	pthread_mutex_lock(&lock);
+	if (completion_count) {
+		next = completions[completion_head];
+		completion_head = (completion_head + 1) % COMPLETION_CAPACITY;
+		--completion_count;
+	}
+	pthread_mutex_unlock(&lock);
+	return next.result ? re_hprintf(pf, "%u %s\n", next.segment, next.result) :
+		re_hprintf(pf, "no completion\n");
 }
 
 /* Idempotently arm the next receive write and report when it has failed. */
@@ -199,6 +256,33 @@ static int stall_cmd(struct re_printf *pf, void *arg)
 	return re_hprintf(pf, "%s", result);
 }
 
+static int gate_cmd(struct re_printf *pf, void *arg)
+{
+	const struct cmd_arg *command = arg;
+	if (!command || !command->prm)
+		return re_hprintf(pf, "invalid gate\n");
+	const char *result = "invalid gate";
+	pthread_mutex_lock(&lock);
+	if (!strcmp(command->prm, "open") && state == IDLE && io_gate == GATE_OFF) {
+		io_gate = GATE_OPEN;
+		result = "armed";
+	}
+	else if (!strcmp(command->prm, "close") && state == CAPTURING && io_gate == GATE_OFF) {
+		io_gate = GATE_CLOSE;
+		result = "armed";
+	}
+	else if (!strcmp(command->prm, "status")) {
+		result = io_blocked ? "blocked" : "not blocked";
+	}
+	else if (!strcmp(command->prm, "release")) {
+		io_gate = GATE_OFF;
+		pthread_cond_broadcast(&changed);
+		result = "released";
+	}
+	pthread_mutex_unlock(&lock);
+	return re_hprintf(pf, "%s\n", result);
+}
+
 static void call_event(enum bevent_ev ev, struct bevent *event, void *arg)
 {
 	(void)arg;
@@ -213,7 +297,7 @@ static void call_event(enum bevent_ev ev, struct bevent *event, void *arg)
 		connected = audio;
 	else if (ev == BEVENT_CALL_CLOSED && connected == audio) {
 		connected = NULL;
-		stop();
+		request_stop();
 	}
 	pthread_mutex_unlock(&lock);
 }
@@ -282,6 +366,8 @@ static struct aufilt filter = {
 static const struct cmd commands[] = {
 	{"voipy_rec_start", 0, 0, "Start PoC recording", start_cmd},
 	{"voipy_rec_stop", 0, 0, "Stop PoC recording", stop_cmd},
+	{"voipy_rec_next", 0, 0, "Read next PoC recording completion", next_cmd},
+	{"voipy_rec_gate", 0, CMD_PRM, "Gate PoC recording open or close", gate_cmd},
 	{"voipy_rec_fail_rx", 0, 0, "Inject receive ENOSPC in PoC recording", fail_rx_cmd},
 	{"voipy_rec_stall", 0, 0, "Stall the PoC recording writer", stall_cmd},
 };
@@ -315,7 +401,10 @@ static int module_close(void)
 	bevent_unregister(call_event);
 	cmd_unregister(baresip_commands(), commands);
 	pthread_mutex_lock(&lock);
-	stop();
+	io_gate = GATE_OFF;
+	request_stop();
+	while (state != IDLE)
+		pthread_cond_wait(&changed, &lock);
 	quitting = true;
 	pthread_cond_broadcast(&changed);
 	pthread_mutex_unlock(&lock);

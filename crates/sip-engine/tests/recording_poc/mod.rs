@@ -186,11 +186,42 @@ fn verify_segment(files: &[std::path::PathBuf; 2], finalize: bool) {
     }
 }
 
+async fn command(control: &BaresipControl, cmd: &str, expected: &str) {
+    assert_eq!(control.invoke(cmd).await.unwrap().trim(), expected, "{cmd}");
+}
+
+async fn completion(control: &BaresipControl, id: u32, result: &str) {
+    let actual = ready(async || {
+        let reply = control.invoke("voipy_rec_next").await.unwrap();
+        (reply.trim() != "no completion").then_some(reply)
+    })
+    .await;
+    assert_eq!(actual.trim(), format!("{id} {result}"));
+}
+
+async fn start_recording(control: &BaresipControl, id: u32) {
+    command(control, "voipy_rec_start", &format!("{id} start requested")).await;
+    completion(control, id, "recording started").await;
+}
+
+async fn gate_blocked(control: &BaresipControl) {
+    ready(async || {
+        match control
+            .invoke("voipy_rec_gate status")
+            .await
+            .unwrap()
+            .trim()
+        {
+            "not blocked" => None,
+            "blocked" => Some(()),
+            other => panic!("unexpected gate status: {other}"),
+        }
+    })
+    .await;
+}
+
 async fn verify_receive_disk_full(control: &BaresipControl, files: &[std::path::PathBuf; 2]) {
-    assert_eq!(
-        control.invoke("voipy_rec_start").await.unwrap().trim(),
-        "recording started"
-    );
+    start_recording(control, 3).await;
     wait_for_samples(files).await;
     let before = files.each_ref().map(|file| fs::read(file).unwrap());
 
@@ -219,10 +250,7 @@ async fn verify_receive_disk_full(control: &BaresipControl, files: &[std::path::
         track_lengths(files),
         frozen.each_ref().map(|pcm| pcm.len() as u64)
     );
-    assert_eq!(
-        control.invoke("voipy_rec_stop").await.unwrap().trim(),
-        "recording failed"
-    );
+    completion(control, 3, "recording failed").await;
     for (file, pcm) in files.iter().zip(frozen) {
         assert!(
             fs::read(file).unwrap() == pcm,
@@ -254,12 +282,8 @@ async fn verify_stalled_writer(
     files: &[std::path::PathBuf; 2],
     peer_files: &[std::path::PathBuf; 2],
 ) {
-    for control in [caller, callee] {
-        assert_eq!(
-            control.invoke("voipy_rec_start").await.unwrap().trim(),
-            "recording started"
-        );
-    }
+    start_recording(caller, 4).await;
+    start_recording(callee, 1).await;
     wait_for_samples(files).await;
     wait_for_samples(peer_files).await;
     let before = files.each_ref().map(|file| fs::read(file).unwrap());
@@ -300,14 +324,9 @@ async fn verify_stalled_writer(
         440.,
         660.,
     );
-    assert_eq!(
-        caller.invoke("voipy_rec_stop").await.unwrap().trim(),
-        "recording failed: queue full"
-    );
-    assert_eq!(
-        callee.invoke("voipy_rec_stop").await.unwrap().trim(),
-        "recording stopped"
-    );
+    completion(caller, 4, "recording failed: queue full").await;
+    command(callee, "voipy_rec_stop", "1 stop requested").await;
+    completion(callee, 1, "recording stopped").await;
     for (file, pcm) in files.iter().zip(frozen) {
         assert!(
             fs::read(file).unwrap() == pcm,
@@ -360,10 +379,7 @@ fn manual_recording_stop_hangup_and_crash() {
             event(&mut caller, Kind::MediaEstablished).await;
             let first = segment(alice.config.path(), 1);
             assert!(first.iter().all(|path| !path.exists()));
-            assert_eq!(
-                caller.invoke("voipy_rec_start").await.unwrap().trim(),
-                "recording started"
-            );
+            start_recording(&caller, 1).await;
             wait_for_samples(&first).await;
             verify_tone(&fs::read(&first[0]).unwrap(), 440., 660.);
             verify_mute(&caller, &first).await;
@@ -372,10 +388,15 @@ fn manual_recording_stop_hangup_and_crash() {
             let before_drain = track_lengths(&first);
             sleep(Duration::from_millis(250)).await;
             assert_eq!(track_lengths(&first), before_drain);
-            assert_eq!(
-                caller.invoke("voipy_rec_stop").await.unwrap().trim(),
-                "recording stopped"
-            );
+            command(&caller, "voipy_rec_gate close", "armed").await;
+            command(&caller, "voipy_rec_stop", "1 stop requested").await;
+            gate_blocked(&caller).await;
+            command(&caller, "voipy_rec_next", "no completion").await;
+            command(&caller, "mute yes", "call muted").await;
+            command(&caller, "mute no", "call un-muted").await;
+            command(&caller, "voipy_rec_gate release", "released").await;
+            completion(&caller, 1, "recording stopped").await;
+            command(&caller, "voipy_rec_next", "no completion").await;
             assert!(
                 track_lengths(&first)
                     .into_iter()
@@ -399,18 +420,13 @@ fn manual_recording_stop_hangup_and_crash() {
             let failed = segment(alice.config.path(), 2);
             let marker = b"existing recording data";
             fs::write(&failed[1], marker).unwrap();
-            assert_eq!(
-                caller.invoke("voipy_rec_start").await.unwrap().trim(),
-                "recording failed"
-            );
+            command(&caller, "voipy_rec_start", "2 start requested").await;
+            completion(&caller, 2, "recording failed").await;
             // Give the connected call time to deliver more audio before checking rollback.
             sleep(Duration::from_millis(250)).await;
             assert!(fs::read(&failed[0]).unwrap().is_empty());
             assert_eq!(fs::read(&failed[1]).unwrap(), marker);
-            assert_eq!(
-                caller.invoke("voipy_rec_stop").await.unwrap().trim(),
-                "recording failed"
-            );
+            command(&caller, "voipy_rec_next", "no completion").await;
             assert!(
                 failed
                     .iter()
@@ -425,19 +441,18 @@ fn manual_recording_stop_hangup_and_crash() {
 
             // Restart recording without redialing or restarting either peer.
             let second = segment(alice.config.path(), 5);
-            assert_eq!(
-                caller.invoke("voipy_rec_start").await.unwrap().trim(),
-                "recording started"
-            );
+            start_recording(&caller, 5).await;
             wait_for_samples(&second).await;
+            command(&caller, "voipy_rec_gate close", "armed").await;
             caller.invoke("hangup").await.unwrap();
             for control in [&mut caller, &mut callee] {
                 event(control, Kind::Lifecycle(CallEvent::Ended)).await;
             }
-            assert_eq!(
-                caller.invoke("voipy_rec_stop").await.unwrap().trim(),
-                "not recording"
-            );
+            gate_blocked(&caller).await;
+            command(&caller, "voipy_rec_next", "no completion").await;
+            command(&caller, "voipy_rec_gate release", "released").await;
+            completion(&caller, 5, "recording stopped").await;
+            command(&caller, "voipy_rec_next", "no completion").await;
             verify_segment(&second, true);
             assert_eq!(
                 first
@@ -447,11 +462,38 @@ fn manual_recording_stop_hangup_and_crash() {
             );
 
             connect(&mut caller, &mut callee, bob_port).await;
-            let interrupted = segment(alice.config.path(), 6);
-            assert_eq!(
-                caller.invoke("voipy_rec_start").await.unwrap().trim(),
-                "recording started"
+            command(&caller, "voipy_rec_gate open", "armed").await;
+            command(&caller, "voipy_rec_start", "6 start requested").await;
+            gate_blocked(&caller).await;
+            command(&caller, "voipy_rec_next", "no completion").await;
+            caller.invoke("hangup").await.unwrap();
+            for control in [&mut caller, &mut callee] {
+                event(control, Kind::Lifecycle(CallEvent::Ended)).await;
+            }
+            connect(&mut caller, &mut callee, bob_port).await;
+            command(&caller, "voipy_rec_start", "recording busy").await;
+            command(&caller, "voipy_rec_gate status", "blocked").await;
+            command(&caller, "voipy_rec_next", "no completion").await;
+            command(&caller, "voipy_rec_gate release", "released").await;
+
+            // Accept the new segment before consuming the old call's completion.
+            ready(
+                async || match caller.invoke("voipy_rec_start").await.unwrap().trim() {
+                    "recording busy" => None,
+                    "7 start requested" => Some(()),
+                    other => panic!("unexpected start reply: {other}"),
+                },
+            )
+            .await;
+            completion(&caller, 6, "recording cancelled").await;
+            completion(&caller, 7, "recording started").await;
+            command(&caller, "voipy_rec_next", "no completion").await;
+            assert!(
+                segment(alice.config.path(), 6)
+                    .iter()
+                    .all(|file| !file.exists())
             );
+            let interrupted = segment(alice.config.path(), 7);
             wait_for_samples(&interrupted).await;
             timeout(DEADLINE, alice.crash()).await.unwrap();
             verify_segment(&interrupted, false);
